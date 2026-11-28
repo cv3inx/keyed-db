@@ -59,7 +59,7 @@ for (let i = 0; i < 1000;i++) {
         }
     )
 }
-console.log (db.all()) // return internal sorted array
+console.log (db.all()) // return a copy of the sorted array
 console.log (db.paginated(null, 20)) // return first 20 chats
 console.log (db.paginated(null, 20, null, 'before')) // return last 20 chats
 console.log (db.paginated(null, 20, chat => chat.chatID.includes('something'))) // return first 20 chats where the chatID contains 'something'
@@ -83,3 +83,5 @@ db.updateKey(cursorPaginated[1], value => value.timestamp = new Date().getTime()
 | db.delete()    | O(logN)         |
 | db.get()       | O(1)            |
 | db.updateKey() | O(logN)         |
+
+`db.all()` is cached and rebuilt lazily after a write, so prefer iteration or `paginated()` in hot loops.

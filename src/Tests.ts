@@ -81,15 +81,16 @@ describe ('KeyedDB Test', () => {
         data.forEach (v => db.insert(v))
 
         for(let i = 0; i < db.length*0.7;i++) {
-            const itemIndex = Math.floor(Math.random()*db.all().length)
+            const itemIndex = Math.floor(Math.random()*data.length)
             // insert again as long as it's not the lowest one we've inserted
-            db.all()[itemIndex].callStart > 1000 && assert.strictEqual(
-                db.updateKey (db.all()[itemIndex], value => value.callStart = 1000 + i),
+            data[itemIndex].callStart > 1000 && assert.strictEqual(
+                db.updateKey (data[itemIndex], value => value.callStart = 1000 + i),
                 2
             )
         }
         
         assert.strictEqual (db.first.callStart, 1000)
+        assert.deepStrictEqual (db.all(), doSorted([...data], phoneCallKey))
     })
     const paginationTest = (predicate?: (call: ActivePhoneCall) => boolean) => {
         let content = data
@@ -104,6 +105,7 @@ describe ('KeyedDB Test', () => {
         
         while (prevChats.length > 0) {
             totalChats.push (...prevChats)
+            if (prevChats.length < 2) break
             const cursor = (phoneCallKey.key(prevChats[prevChats.length-2])+phoneCallKey.key(prevChats[prevChats.length-1]))/2
             
             const newChats = db.paginated (cursor, 25, predicate)
@@ -135,6 +137,7 @@ describe ('KeyedDB Test', () => {
         
         while (prevChats.length > 0) {
             totalChats.unshift (...prevChats)
+            if (prevChats.length < 2) break
             const cursor = (phoneCallKey.key(prevChats[0])+phoneCallKey.key(prevChats[1]))/2
             
             const newChats = db.paginated (cursor, 25, predicate, 'before')
@@ -244,14 +247,14 @@ describe ('KeyedDB Test', () => {
 
         assert.strictEqual (
             JSON.stringify(db),
-            JSON.stringify(db['array'])
+            JSON.stringify(db.all())
         )
         assert.strictEqual (
             JSON.stringify(
                 { db }
             ),
             JSON.stringify(
-                { db: db['array'] }
+                { db: db.all() }
             )
         )
     })
@@ -316,6 +319,13 @@ describe ('Edge cases', () => {
         assert.deepStrictEqual(db.delete({id:'clone',k:1}), {id:'a',k:1})
         assert.strictEqual(db.get('a'), undefined)
         assert.strictEqual(db.length, 0)
+    })
+    it ('should paginate before with a predicate', () => {
+        const db = make()
+        for (let i = 0; i < 10; i++) db.insert({id:'i'+i,k:i})
+
+        assert.deepStrictEqual(db.paginated(8, 2, v => v.k % 2 === 0, 'before').map(v => v.k), [4,6])
+        assert.deepStrictEqual(db.paginated(9, 2, v => v.k % 2 === 0, 'before').map(v => v.k), [6,8])
     })
     it ('should reindex the ID when an update changes it', () => {
         const db = new KeyedDB<{k:string}, string>({ key: v => v.k, compare: (a, b) => a.toLowerCase().localeCompare(b.toLowerCase()) })
