@@ -15,7 +15,7 @@ export interface IKeyedDB<T, K> extends Iterable<T> {
     last: T
 
     get(id: string): T
-    toJSON()
-    insert(...values: T[])
-    delete(value: T): T
+    toJSON(): T[]
+    insert(...values: T[]): void
+    delete(value: T): T | null
 }

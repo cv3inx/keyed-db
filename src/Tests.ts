@@ -15,7 +15,7 @@ type ActivePhoneCall = {
     from: string
     info?: any
 }
-const phoneCallKey = {
+const phoneCallKey: Comparable<ActivePhoneCall, number> = {
     key: (p: ActivePhoneCall) => p.callStart*1000 + (hashCode(p.from) % 1000),
     compare: (a, b) => a-b
 } 
@@ -23,8 +23,8 @@ const phoneCallKeyStr: Comparable<ActivePhoneCall, string> = {
     key: (p: ActivePhoneCall) => p.callStart.toString() + p.from,
     compare: (a, b) => a.localeCompare (b)
 }
-const doSorted = (list: ActivePhoneCall[], key) => list.sort ((a, b) => (
-    key.key ? key.compare(key.key(a), key.key(b)) : (key(a) - key(b))
+const doSorted = (list: ActivePhoneCall[], key: Comparable<ActivePhoneCall, any>) => list.sort ((a, b) => (
+    key.compare(key.key(a), key.key(b))
 ))
 describe ('Binary Search Tests', () => {
     it ('should work with one item', () => {
@@ -63,7 +63,7 @@ describe ('KeyedDB Test', () => {
                 .map ((_, i) => ({callStart: (Math.random()*10000 + 10000), from: `Jeff ${i}`}))
         
     })
-    const correctlySortTest = key => {
+    const correctlySortTest = (key: Comparable<ActivePhoneCall, any>) => {
         const db = new KeyedDB (key)
         
         data.forEach (v => db.insert(v))
@@ -91,7 +91,7 @@ describe ('KeyedDB Test', () => {
         
         assert.strictEqual (db.first.callStart, 1000)
     })
-    const paginationTest = (predicate) => {
+    const paginationTest = (predicate?: (call: ActivePhoneCall) => boolean) => {
         let content = data
 
         const db = new KeyedDB (phoneCallKey)
@@ -122,7 +122,7 @@ describe ('KeyedDB Test', () => {
             assert.deepStrictEqual (totalChats[i], sorted[i], "failed at index " + i)
         }
     }
-    const paginationTestBefore = predicate => {
+    const paginationTestBefore = (predicate?: (call: ActivePhoneCall) => boolean) => {
         let content = data
 
         const db = new KeyedDB (phoneCallKey)
@@ -154,7 +154,7 @@ describe ('KeyedDB Test', () => {
         }
     }
 
-    const paginationTestStr = (predicate) => {
+    const paginationTestStr = (predicate?: (call: ActivePhoneCall) => boolean) => {
         let content = data
 
         const db = new KeyedDB (phoneCallKeyStr)
@@ -218,21 +218,22 @@ describe ('KeyedDB Test', () => {
         assert.deepStrictEqual(insertion0, content[idx-1])
 
         const item = db.delete(content[idx+2])
+        assert.ok(item)
         const [insertion] = db.insertIfAbsent(item)
         assert.deepStrictEqual(insertion, item)
     })
     it ('should paginate \'after\' correctly', () => {
-        paginationTest (null)
+        paginationTest ()
         paginationTest (call => call.callStart > 15000)
         paginationTest (call => call.callStart < 17000)
     })
     it ('should paginate \'after\' correctly with str', () => {
-        paginationTestStr (null)
+        paginationTestStr ()
         paginationTestStr (call => call.callStart > 15000)
         paginationTestStr (call => call.callStart < 17000)
     })
     it ('should paginate \'before\' correctly', () => {
-        paginationTestBefore (null)
+        paginationTestBefore ()
         paginationTest (call => call.callStart > 15000)
         paginationTest (call => call.callStart < 17000)
     })
@@ -263,5 +264,65 @@ describe ('KeyedDB Test', () => {
             result.push(item)
         }
         assert.deepStrictEqual (result, data)
+    })
+})
+describe ('Edge cases', () => {
+    type Item = { id: string, k: number }
+    const itemKey: Comparable<Item, number> = { key: v => v.k, compare: (a, b) => a-b }
+    const make = () => new KeyedDB<Item, number>(itemKey, v => v.id)
+
+    it ('should not crash paginating past the end or before the start', () => {
+        const db = make()
+        db.insert({id:'a',k:1},{id:'b',k:2})
+
+        assert.deepStrictEqual(db.paginated(10, 5), [])
+        assert.deepStrictEqual(db.paginated(10, 5, undefined, 'before'), [{id:'a',k:1},{id:'b',k:2}])
+        assert.deepStrictEqual(db.paginated(0, 5), [{id:'a',k:1},{id:'b',k:2}])
+        assert.deepStrictEqual(db.paginated(0, 5, undefined, 'before'), [])
+        assert.deepStrictEqual(db.paginated(null, 0), [])
+    })
+    it ('should compare keys with the comparator', () => {
+        type Dated = { id: string, at: Date }
+        const db = new KeyedDB<Dated, Date>({ key: v => v.at, compare: (a,b) => a.getTime()-b.getTime() }, v => v.id)
+        const t0 = new Date(1000), t1 = new Date(2000), t2 = new Date(3000)
+        db.insert({id:'a',at:t0},{id:'b',at:t1},{id:'c',at:t2})
+
+        assert.deepStrictEqual(db.insertIfAbsent({id:'d', at:new Date(1000)}), [])
+        assert.deepStrictEqual(db.paginated(new Date(2000), 5).map(v => v.id), ['c'])
+        assert.deepStrictEqual(db.paginated(new Date(2000), 5, undefined, 'before').map(v => v.id), ['a'])
+        assert.deepStrictEqual(db.delete({id:'b', at:new Date(2000)}), {id:'b',at:t1})
+        assert.deepStrictEqual(db.all().map(v => v.id), ['a','c'])
+    })
+    it ('should handle IDs that exist on Object.prototype', () => {
+        const db = make()
+        db.insert({id:'toString',k:1})
+        assert.deepStrictEqual(db.get('toString'), {id:'toString',k:1})
+        db.insert({id:'__proto__',k:2})
+        assert.strictEqual(db.length, 2)
+        assert.strictEqual(db.deleteById('constructor', false), undefined)
+    })
+    it ('should keep the old value when an upsert fails', () => {
+        const db = make()
+        db.insert({id:'a',k:1},{id:'b',k:2})
+
+        assert.throws(() => db.upsert({id:'a',k:2}), /duplicate key/)
+        assert.deepStrictEqual(db.get('a'), {id:'a',k:1})
+        assert.deepStrictEqual(db.all().map(v => v.id), ['a','b'])
+    })
+    it ('should not leave a stale dict entry when deleting a key-equal clone', () => {
+        const db = make()
+        db.insert({id:'a',k:1})
+
+        assert.deepStrictEqual(db.delete({id:'clone',k:1}), {id:'a',k:1})
+        assert.strictEqual(db.get('a'), undefined)
+        assert.strictEqual(db.length, 0)
+    })
+    it ('should reindex the ID when an update changes it', () => {
+        const db = new KeyedDB<{k:string}, string>({ key: v => v.k, compare: (a, b) => a.toLowerCase().localeCompare(b.toLowerCase()) })
+        db.insert({k:'A'})
+
+        assert.strictEqual(db.update('A', v => { v.k = 'a' }), 1)
+        assert.deepStrictEqual(db.get('a'), {k:'a'})
+        assert.strictEqual(db.get('A'), undefined)
     })
 })

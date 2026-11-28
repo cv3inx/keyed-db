@@ -14,8 +14,8 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
    */
   constructor(key: Comparable<T, K>, id?: Identifiable<T>) {
     this.key = key
-    this.idGetter = id || (v => this.key.key(v).toString())
-    this.dict = {}
+    this.idGetter = id || (v => String(this.key.key(v)))
+    this.dict = Object.create(null)
     this.array = []
   }
   get length() {
@@ -49,10 +49,16 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
   upsert(...values: T[]) {
     const updates: T[] = [] 
     values.forEach(v => {
-      if (!v) return
+      if (v === null || v === undefined) return
 
       const deleted = this.deleteById(this.idGetter(v), false)
-      this._insertSingle(v)
+      try {
+        this._insertSingle(v)
+      } catch (e) {
+        // restore the old value so a failed upsert never loses data
+        if (deleted) this._insertSingle(deleted)
+        throw e
+      }
       // add to updates
       deleted && updates.push(v)
     })
@@ -66,13 +72,14 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
   insertIfAbsent(...values: T[]) {
     const insertions: T[] = []
     values.forEach(v => {
-      if (!v) return
+      if (v === null || v === undefined) return
       // if ID is present
       const presentValue = this.get( this.idGetter(v) )
       if (presentValue) return
       // if key is present
       const presentKey = this.firstIndex(v)
-      if (this.array[presentKey] && this.key.key(this.array[presentKey]) === this.key.key(v)) return
+      const atKey = this.array[presentKey]
+      if (atKey && this.key.compare(this.key.key(atKey), this.key.key(v)) === 0) return
 
       this.insert(v)
       insertions.push(v)
@@ -94,10 +101,10 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
   }
   delete(value: T) {
     const index = this.firstIndex (value)
-    if (index < 0 || index >= this.array.length || this.key.key(value) !== this.key.key(this.array[index])) {
+    if (index < 0 || index >= this.array.length || this.key.compare(this.key.key(value), this.key.key(this.array[index])) !== 0) {
         return null
     }
-    delete this.dict[this.idGetter(value)]
+    delete this.dict[this.idGetter(this.array[index])]
     return this.array.splice (index, 1)[0]
   }
   slice(start?: number, end?: number) {
@@ -109,7 +116,7 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
   /** Clears the DB */
   clear() {
     this.array = []
-    this.dict = {}
+    this.dict = Object.create(null)
   }
   get(id: string) {
     return this.dict[id]
@@ -131,12 +138,17 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
         const oldKey = this.key.key(value)
         update(value)
         const newKey = this.key.key(value)
-        if (newKey !== oldKey) {
+        const newId = this.idGetter(value)
+        if (this.key.compare(newKey, oldKey) !== 0) {
           delete this.dict[id]
           this.array.splice(idx, 1)
 
           this._insertSingle(value)
           return 2
+        }
+        if (newId !== id) {
+          delete this.dict[id]
+          this.dict[newId] = value
         }
         return 1
       }
@@ -151,10 +163,9 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
   filter(predicate: (value: T, index: number) => boolean) {
     const db = new KeyedDB (this.key, this.idGetter)
     db.array = this.array.filter ((value, index) => {
-      if (predicate(value, index)) {
-        db.dict[ this.idGetter (value) ] = value
-        return true
-      }
+      const keep = predicate(value, index)
+      if (keep) db.dict[ this.idGetter (value) ] = value
+      return keep
     })
     return db
   }
@@ -166,7 +177,7 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
    * @param mode whether to get the content `before` the cursor or `after` the cursor; default=`after`
    */
   paginatedByValue(value: T | null, limit: number, predicate?: (value: T, index: number) => boolean, mode: PaginationMode = 'after') {
-    return this.paginated (value && this.key.key(value), limit, predicate, mode)
+    return this.paginated (value === null || value === undefined ? null : this.key.key(value), limit, predicate, mode)
   }
   /**
    * Get the values of the data in a paginated manner
@@ -181,7 +192,9 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
       index = binarySearch (this.array, v => this.key.compare(cursor, this.key.key(v)))
     
       if (index < 0) index = 0
-      if (this.key.key(this.array[index]) === cursor) index += (mode === 'after' ? 1 : 0)
+      else if (index < this.array.length && this.key.compare(this.key.key(this.array[index]), cursor) === 0) {
+        index += (mode === 'after' ? 1 : 0)
+      }
     }
     return this.filtered (index, limit, mode, predicate)
   }
@@ -198,7 +211,7 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
       
       if (index >= this.array.length) this.array.push (value)
       else if (index < 0) this.array.unshift (value)
-      else if (this.key.key(value) !== this.key.key(this.array[index])) this.array.splice (index, 0, value)
+      else if (this.key.compare(this.key.key(value), this.key.key(this.array[index])) !== 0) this.array.splice (index, 0, value)
       else throw new Error(`duplicate key: ${this.key.key(value)}, of inserting: ${valueID}, present: ${this.idGetter(this.array[index])}`)
     
     } else {
@@ -207,24 +220,19 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
     this.dict[valueID] = value
   }
   private filtered (start: number, count: number, mode: PaginationMode, predicate?: (value: T, index: number) => boolean) {
-    let arr: T[]
+    const arr: T[] = []
+    if (count <= 0) return arr
     if (mode === 'after') {
-      if (predicate) {
-        arr = []
-        for (let item of this.array.slice (start)) {
-          predicate (item, start+arr.length) && arr.push (item)
-          if (arr.length >= count) break
-        }
-      } else arr = this.array.slice (start, start+count)
-    } else if (mode === 'before') {
-      if (predicate) {
-        arr = []
-        for (let i = start-1; i >= 0; i--) {
-          let item = this.array[i]
-          predicate (item, start+arr.length) && arr.unshift (item)
-          if (arr.length >= count) break
-        }
-      } else arr = this.array.slice ( Math.max(start-count, 0), start)
+      for (let i = Math.max(start, 0); i < this.array.length && arr.length < count; i++) {
+        const item = this.array[i]
+        if (!predicate || predicate(item, i)) arr.push(item)
+      }
+    } else {
+      for (let i = Math.min(start, this.array.length)-1; i >= 0 && arr.length < count; i--) {
+        const item = this.array[i]
+        if (!predicate || predicate(item, i)) arr.push(item)
+      }
+      arr.reverse()
     }
     return arr
   }
