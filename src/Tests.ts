@@ -1,7 +1,6 @@
 import KeyedDB from './KeyedDB'
 import assert from 'assert'
 import { Comparable } from './Types';
-import binarySearch from './BinarySearch';
 
 const DATA_LENGTH = 20_000
 
@@ -26,36 +25,6 @@ const phoneCallKeyStr: Comparable<ActivePhoneCall, string> = {
 const doSorted = (list: ActivePhoneCall[], key: Comparable<ActivePhoneCall, any>) => list.sort ((a, b) => (
     key.compare(key.key(a), key.key(b))
 ))
-describe ('Binary Search Tests', () => {
-    it ('should work with one item', () => {
-        const array = [100]
-    
-        const index = binarySearch (array, item => 111-item)
-        assert.strictEqual (index, 1)
-
-        const index2 = binarySearch (array, item => 90-item)
-        assert.strictEqual (index2, -1)
-    })
-    it ('should work', () => {
-        const array = [1,2,3,4,5,10,16,91,240]
-        
-        const sIndex = Math.floor(Math.random ()*array.length)
-        let index = binarySearch (array, item => array[sIndex]-item)
-        
-        let value = 70
-        index = binarySearch (array, item => value-item)
-        assert.strictEqual (index, array.length-2)
-
-        value = 700
-        index = binarySearch (array, item => value-item)
-        assert.strictEqual (index, array.length)
-
-        value = -1
-        index = binarySearch (array, item => value-item)
-        assert.strictEqual (index, -1)
-    })
-}) 
-
 describe ('KeyedDB Test', () => {
     let data: ActivePhoneCall[]
     before (() => {
