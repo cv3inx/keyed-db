@@ -78,28 +78,29 @@ const findNode = <T, K>(root: TreeNode<T, K> | null, key: K, compare: (a: K, b: 
   return null
 }
 
-const rankOf = <T, K>(root: TreeNode<T, K> | null, key: K, compare: (a: K, b: K) => number) => {
+const lowerBound = <T, K>(arr: T[], key: K, keyOf: (v: T) => K, compare: (a: K, b: K) => number) => {
+  let lo = 0
+  let hi = arr.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (compare(keyOf(arr[mid]), key) < 0) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+const locate = <T, K>(root: TreeNode<T, K> | null, key: K, compare: (a: K, b: K) => number) => {
   let rank = 0
   while (root) {
-    if (compare(key, root.key) <= 0) root = root.left
+    const cmp = compare(key, root.key)
+    if (cmp === 0) return [rank + size(root.left), true] as const
+    if (cmp < 0) root = root.left
     else {
       rank += size(root.left) + 1
       root = root.right
     }
   }
-  return rank
-}
-
-const selectNode = <T, K>(root: TreeNode<T, K> | null, index: number): TreeNode<T, K> | null => {
-  while (root) {
-    const leftSize = size(root.left)
-    if (index < leftSize) root = root.left
-    else if (index > leftSize) {
-      index -= leftSize + 1
-      root = root.right
-    } else return root
-  }
-  return null
+  return [rank, false] as const
 }
 
 const firstNode = <T, K>(root: TreeNode<T, K>) => {
@@ -130,13 +131,14 @@ const toArray = <T, K>(root: TreeNode<T, K> | null) => {
 
 export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
   private root: TreeNode<T, K> | null
-  private dict: Map<string, TreeNode<T, K>>
+  private dict: { [key: string]: TreeNode<T, K> }
   /* Order values */
   private key: Comparable<T, K>
   /* Identify values */
   private idGetter: (v: T) => string
   private compare: (a: K, b: K) => number
   private cached: T[] | null
+  private reads: number
   /**
    * @param key Return the unique key used to sort items
    * @param id The unique ID for the items
@@ -146,8 +148,9 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
     this.idGetter = id || (v => String(this.key.key(v)))
     this.compare = (a, b) => this.key.compare(a, b)
     this.root = null
-    this.dict = new Map()
+    this.dict = Object.create(null)
     this.cached = null
+    this.reads = 0
   }
   get length() {
     return size(this.root)
@@ -183,7 +186,7 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
       if (v === null || v === undefined) return
 
       const id = this.idGetter(v)
-      const existing = this.dict.get(id)
+      const existing = this.dict[id]
       if (existing) {
         const oldKey = existing.key
         const oldValue = existing.value
@@ -212,7 +215,8 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
     values.forEach(v => {
       if (v === null || v === undefined) return
       // if ID is present
-      if (this.dict.has(this.idGetter(v))) return
+      const existing = this.dict[this.idGetter(v)]
+      if (existing) return
       // if key is present
       if (findNode(this.root, this.key.key(v), this.compare)) return
       this._insertSingle(v)
@@ -226,7 +230,7 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
    * @param assertPresent
    */
   deleteById(id: string, assertPresent: boolean = true) {
-    const node = this.dict.get(id)
+    const node = this.dict[id]
     if (!node) {
       if (assertPresent) throw new Error(`Value not found`)
       else return
@@ -252,11 +256,13 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
   /** Clears the DB */
   clear() {
     this.root = null
-    this.dict = new Map()
+    this.dict = Object.create(null)
     this.cached = null
+    this.reads = 0
   }
   get(id: string) {
-    return this.dict.get(id)?.value as T
+    const node = this.dict[id]
+    return node ? node.value : undefined as unknown as T
   }
   all() {
     if (!this.cached) this.cached = toArray(this.root)
@@ -269,29 +275,30 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
    * @param update
    */
   update(id: string, update: (value: T) => void) {
-    const node = this.dict.get(id)
+    const node = this.dict[id]
     if (!node) return
 
     const oldKey = node.key
     update(node.value)
     const newKey = this.key.key(node.value)
     const newId = this.idGetter(node.value)
-    if (newId !== id && this.dict.has(newId)) throw new Error('duplicate ID being inserted: ' + newId)
+    if (newId !== id && this.dict[newId]) throw new Error('duplicate ID being inserted: ' + newId)
 
     if (this.compare(newKey, oldKey) !== 0) {
       if (findNode(this.root, newKey, this.compare)) throw new Error(`duplicate key: ${newKey}`)
       this.root = removeNode(this.root, oldKey, this.compare)
-      this.dict.delete(id)
+      delete this.dict[id]
       this._add(newKey, node.value, newId)
       return 2
     }
 
     node.key = newKey
     if (newId !== id) {
-      this.dict.delete(id)
-      this.dict.set(newId, node)
+      delete this.dict[id]
+      this.dict[newId] = node
     }
     this.cached = null
+    this.reads = 0
     return 1
   }
   /**
@@ -326,11 +333,29 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
    * @param mode whether to get the content `before` the cursor or `after` the cursor; default=`after`
    */
   paginated(cursor: K | null, limit: number, predicate?: (value: T, index: number) => boolean, mode: PaginationMode = 'after') {
+    // flat cache wins on read-heavy loads; build it lazily on the second read after a write
+    if (!predicate) {
+      if (!this.cached && this.reads > 0) this.cached = toArray (this.root)
+      if (this.cached) {
+        const arr = this.cached
+        let index = mode === 'after' ? 0 : arr.length
+        if (cursor !== null && typeof cursor !== 'undefined') {
+          index = lowerBound (arr, cursor, this.key.key, this.compare)
+          if (index < arr.length && this.compare(this.key.key(arr[index]), cursor) === 0) {
+            index += (mode === 'after' ? 1 : 0)
+          }
+        }
+        this.reads++
+        const count = Math.floor(limit)
+        if (mode === 'after') return arr.slice (index, index + count)
+        return arr.slice (Math.max(index - count, 0), index)
+      }
+      this.reads++
+    }
     let index = mode === 'after' ? 0 : this.length
     if (cursor !== null && typeof cursor !== 'undefined') {
-      index = rankOf (this.root, cursor, this.compare)
-      const node = index < this.length && selectNode (this.root, index)
-      if (node && this.compare(node.key, cursor) === 0) index += (mode === 'after' ? 1 : 0)
+      const located = locate (this.root, cursor, this.compare)
+      index = located[0] + (located[1] && mode === 'after' ? 1 : 0)
     }
     return mode === 'after'
       ? this.collectAfter (index, limit, predicate)
@@ -339,8 +364,8 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
   private collectAfter (start: number, limit: number, predicate?: (value: T, index: number) => boolean) {
     limit = Math.floor(limit)
     const arr: T[] = []
-    if (limit <= 0) return arr
-    this.walkRange (start, Infinity, (value, index) => {
+    if (limit <= 0 || start >= this.length) return arr
+    this.iterateFrom (start, true, (value, index) => {
       if (!predicate || predicate(value, index)) {
         arr.push(value)
         if (arr.length >= limit) return false
@@ -352,22 +377,47 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
   private collectBefore (start: number, limit: number, predicate?: (value: T, index: number) => boolean) {
     limit = Math.floor(limit)
     const arr: T[] = []
-    if (limit <= 0) return arr
-    if (!predicate) {
-      for (let i = Math.min(start, this.length) - 1; i >= 0 && arr.length < limit; i--) {
-        arr.push(selectNode (this.root, i)!.value)
-      }
-      return arr.reverse()
-    }
-    // keep only the last `limit` matches of the prefix
-    this.walkRange (0, Math.min(start, this.length), (value, index) => {
-      if (predicate(value, index)) {
+    const from = Math.min(start, this.length) - 1
+    if (limit <= 0 || from < 0) return arr
+    this.iterateFrom (from, false, (value, index) => {
+      if (!predicate || predicate(value, index)) {
         arr.push(value)
-        if (arr.length > limit) arr.shift()
+        if (arr.length >= limit) return false
       }
       return true
     })
-    return arr
+    return arr.reverse()
+  }
+  /** In-order traversal from a rank, forwards or backwards, without recursion. */
+  private iterateFrom (rank: number, forward: boolean, visit: (value: T, index: number) => boolean) {
+    const stack: TreeNode<T, K>[] = []
+    let node = this.root
+    let k = rank
+    while (node) {
+      const leftSize = size(node.left)
+      if (k < leftSize) {
+        if (forward) stack.push(node)
+        node = node.left
+      } else if (k === leftSize) {
+        stack.push(node)
+        break
+      } else {
+        if (!forward) stack.push(node)
+        k -= leftSize + 1
+        node = node.right
+      }
+    }
+    let index = rank
+    while (stack.length) {
+      const current = stack.pop()!
+      if (!visit(current.value, index)) return
+      index += forward ? 1 : -1
+      let next = forward ? current.right : current.left
+      while (next) {
+        stack.push(next)
+        next = forward ? next.left : next.right
+      }
+    }
   }
   /** Visits the values ranked in [start, end) in order, pruning subtrees outside the range. */
   private walkRange (start: number, end: number, visit: (value: T, index: number) => boolean) {
@@ -396,14 +446,15 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
       size: 1
     }
     this.root = insertNode (this.root, node, this.compare)
-    this.dict.set(id, node)
+    this.dict[id] = node
     this.cached = null
+    this.reads = 0
   }
   private _insertSingle(value: T) {
     if (value === null || value === undefined) throw new Error ('falsey value')
 
     const valueID = this.idGetter(value)
-    if (this.dict.has(valueID)) {
+    if (this.dict[valueID]) {
         throw new Error('duplicate ID being inserted: ' + valueID)
     }
 
@@ -417,8 +468,9 @@ export default class KeyedDB<T, K> implements IKeyedDB<T, K> {
   }
   private _removeNode (node: TreeNode<T, K>) {
     this.root = removeNode (this.root, node.key, this.compare)
-    this.dict.delete (this.idGetter(node.value))
+    delete this.dict[this.idGetter(node.value)]
     this.cached = null
+    this.reads = 0
     return node.value
   }
   *[Symbol.iterator](): Iterator<T> {
